@@ -30,9 +30,13 @@ Prepare one JSON file per link you choose to send. The desktop script reads loca
 
 For material you have permission to copy, replace `summary` with a `rights` attribution and a `blocks` array. Each block is a plain paragraph, a heading such as `{"heading":"Results"}`, or a licensed local image such as `{"image":"map.jpg","alt":"Predicted lava flow","credit":"Creator and license"}`. Keep JPEG or PNG files beside the JSON. Check the rights for each image separately.
 
-Run `python3 read_later.py article.json` to create an EPUB beside the JSON. Review it before sending. Delivery requires the updated [RSS worker](rss.py) on the Kindle and an existing `inkwell-ssh --wifi` helper on the computer that verifies the Kindle's host key and forwards standard input.
+Run `python3 read_later.py article.json` and review the EPUB at the printed path. To send it, install the updated [RSS worker](rss.py) and use your existing SSH connection. Leave the cover open at Home. Replace `kindle` with your verified SSH host and use the printed filename.
 
-Leave the cover open at Home and run `python3 read_later.py article.json --send`. Open **RSS → Accounts → On this Kindle → Read Later**. If the Kindle is busy or offline, retry the same command later. Sharing the same URL again keeps the first copy and its read status. URL matching ignores fragments and common tracking parameters. The local list holds 60 articles. Unsubscribing from Read Later deletes the whole list.
+```sh
+ssh kindle '/usr/bin/python3 -IB /usr/local/apps/rss/rss.py receive' < 123456789.epub
+```
+
+Open **RSS → Accounts → On this Kindle → Read Later**. If the Kindle is busy or offline, retry the same command later. Sharing the same URL again keeps the first copy and its read status. URL matching ignores fragments and common tracking parameters. The local list holds 60 articles. Unsubscribing from Read Later deletes the whole list.
 
 ## Installation and privacy
 

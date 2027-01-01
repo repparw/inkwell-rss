@@ -3,9 +3,11 @@
 import fcntl
 import hashlib
 import html
+import io
 import json
 import sys
 import urllib.request
+import zipfile
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -238,56 +240,56 @@ def idle_home(
 
 
 def receive(stream):
-    meta = json.loads(stream.readline(16384))
-    url = url_ok(meta["url"])
     data = stream.read(MAX_TRANSFER + 1)
-    if (
-        not data
-        or len(data) > MAX_TRANSFER
-        or hashlib.sha256(data).hexdigest() != meta["sha256"]
-    ):
-        raise ValueError("Invalid or incomplete transfer")
+    if len(data) > MAX_TRANSFER:
+        raise ValueError("Article exceeds 6 MiB")
+    # Read the source and the existing book cache comment from the reviewed EPUB.
+    with zipfile.ZipFile(io.BytesIO(data)) as book_file:
+        if (
+            sum(i.file_size for i in book_file.infolist()) > MAX_TRANSFER
+            or book_file.testzip()
+        ):
+            raise ValueError("Oversized or damaged EPUB")
+        package = ET.fromstring(
+            book_file.read("book.opf"), parser=ET.XMLParser(target=FeedTree())
+        )
+        title = clean(package.findtext(".//{*}title"))[:220]
+        url = url_ok(package.findtext(".//{*}source", ""))
+        uid = ident("read-later\n" + url)
+        version, minutes = book_file.comment.split(b":")
+        if not title or version != uid.encode() or not minutes.isdigit():
+            raise ValueError("Expected a Read Later EPUB")
+
     # A slow sender must not hold the local feed worker lock during transfer.
     with open(__file__, "rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return store_article(ident("read-later\n" + url), meta, data)
-
-
-def store_article(uid, meta, data):
-    if not idle_home():
-        raise SystemExit("Leave the cover open and return to Home before sending")
-    feeds = state()
-    if READ_LATER not in feeds and len(feeds) >= MAX_FEEDS:
-        raise ValueError("No free feed slot")
-    feed = feeds.setdefault(
-        READ_LATER, {"title": "Read Later", "url": "inkwell:read-later", "entries": {}}
-    )
-    entries = feed["entries"]
-    path = HOME / (uid + ".epub")
-    if uid in entries and path.is_file():
-        with path.open("rb") as existing:
-            if (
-                hashlib.file_digest(existing, "sha256").hexdigest()
-                != entries[uid]["version"]
-            ):
-                raise ValueError("Stored article checksum mismatch")
-        return "Already delivered"
-    if path.exists() or (uid not in entries and len(entries) >= 60):
-        raise ValueError("Read Later is full or the filename is in use")
-    entry = entries.setdefault(
-        uid,
-        {
-            "title": clean(meta["title"])[:220],
+        if not idle_home():
+            raise ValueError("Leave the cover open and return to Home before sending")
+        feeds = state()
+        if READ_LATER not in feeds and len(feeds) >= MAX_FEEDS:
+            raise ValueError("No free feed slot")
+        feed = feeds.setdefault(
+            READ_LATER,
+            {"title": "Read Later", "url": "inkwell:read-later", "entries": {}},
+        )
+        entries = feed["entries"]
+        path = HOME / (uid + ".epub")
+        if uid in entries and path.is_file():
+            return "Already delivered"
+        if uid not in entries and len(entries) >= 60:
+            raise ValueError("Read Later is full")
+        if path.exists() and path.read_bytes() != data:
+            raise ValueError("Article filename already in use")
+        entries[uid] = {
+            "title": title,
             "date": datetime.now(UTC).isoformat(),
-            "minutes": int(meta["minutes"]),
-            "read": False,
-        },
-    )
-    entry["version"] = meta["sha256"]
-    HOME.mkdir(parents=True, exist_ok=True)
-    write(path, data)
-    save(feeds, prune=False)
-    return "Delivered to Read Later"
+            "minutes": int(minutes),
+            "read": entries.get(uid, {}).get("read", False),
+        }
+        HOME.mkdir(parents=True, exist_ok=True)
+        write(path, data)
+        save(feeds, prune=False)
+        return "Delivered to Read Later"
 
 
 def action(cmd, arg="", status=""):
@@ -332,16 +334,23 @@ def action(cmd, arg="", status=""):
 
 
 if __name__ == "__main__":
-    try:
-        if sys.argv[1:] == ["receive"]:
+    if sys.argv[1:] == ["receive"]:
+        try:
             print(receive(sys.stdin.buffer))
-        else:
-            with open(__file__, "rb") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                sys.exit(action(*sys.argv[1:]))
-    except (OSError, ValueError) as exc:
-        if sys.argv[1:] == ["receive"]:
+            sys.exit(0)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            ET.ParseError,
+            zipfile.BadZipFile,
+        ) as exc:
             sys.exit(str(exc))
-        sys.exit(2 if isinstance(exc, OSError) else 5)
-    except (ET.ParseError, LookupError):
+    try:
+        with open(__file__, "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            sys.exit(action(*sys.argv[1:]))
+    except OSError:
+        sys.exit(2)
+    except (ValueError, ET.ParseError, LookupError):
         sys.exit(5)

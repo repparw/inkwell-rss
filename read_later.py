@@ -1,9 +1,7 @@
-"""Build a reviewed article or linked summary. Only --send contacts the reader."""
+"""Build a Read Later EPUB from reviewed local text and images."""
 
 import argparse
-import hashlib
 import json
-import subprocess
 from html import escape
 from pathlib import Path
 from urllib.parse import unquote_plus, urlsplit
@@ -83,7 +81,7 @@ def build(path):
         raise ValueError("Missing article text")
     if rights:
         html.append(f"<p><em>{escape(rights)}</em></p>")
-    payload, minutes = miniflux.epub(
+    payload, _ = miniflux.epub(
         uid,
         title,
         author,
@@ -96,35 +94,14 @@ def build(path):
     )
     if len(payload) > rss.MAX_TRANSFER:
         raise ValueError("Article exceeds 6 MiB")
-    meta = {
-        "title": title,
-        "url": url,
-        "minutes": minutes,
-        "sha256": hashlib.sha256(payload).hexdigest(),
-    }
-    return uid, meta, payload
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("article", type=Path)
-    parser.add_argument("--send", action="store_true")
-    args = parser.parse_args()
-    uid, meta, payload = build(args.article)
-    output = args.article.with_name(uid + ".epub")
-    miniflux.write(output, payload)
-    print(output, flush=True)
-    if args.send:
-        subprocess.run(
-            [
-                "inkwell-ssh",
-                "--wifi",
-                "/usr/bin/python3 -IB /usr/local/apps/rss/rss.py receive",
-            ],
-            input=json.dumps(meta).encode() + b"\n" + payload,
-            check=True,
-        )
+    return uid, payload
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("article", type=Path)
+    path = parser.parse_args().article
+    uid, payload = build(path)
+    output = path.with_name(uid + ".epub")
+    miniflux.write(output, payload)
+    print(output)

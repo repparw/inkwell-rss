@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import read_later
 import rss
@@ -30,24 +30,20 @@ class ReadLater(TestCase):
         path.write_text(json.dumps(self.article))
         return read_later.build(path)
 
-    def transfer(self):
-        uid, meta, data = self.build()
-        return uid, json.dumps(meta).encode() + b"\n" + data
-
     def test_linked_summary(self):
-        _, meta, data = self.build()
-        self.assertEqual(meta["url"], "https://example.org/story?x=1")
+        _, data = self.build()
+        url = "https://example.org/story?x=1"
         with ZipFile(io.BytesIO(data)) as z:
             metadata = ET.fromstring(z.read("book.opf"))
             for key, value in [
                 ("creator", "A Writer"),
                 ("publisher", "Paper"),
-                ("source", meta["url"]),
+                ("source", url),
                 ("title", "New & old"),
             ]:
                 self.assertEqual(metadata.findtext(".//{*}" + key), value)
             doc = ET.fromstring(z.read("article.xhtml"))
-            self.assertEqual(doc.find(".//{*}a").get("href"), meta["url"])
+            self.assertEqual(doc.find(".//{*}a").get("href"), url)
             self.assertEqual(doc.findtext(".//{*}h2"), "Summary")
             self.assertIn(self.article["summary"], "".join(doc.itertext()))
             self.assertIsNone(doc.find(".//{*}img"))
@@ -67,8 +63,8 @@ class ReadLater(TestCase):
     @patch("rss.fetch", side_effect=AssertionError("local feed contacted a server"))
     @patch("rss.idle_home", return_value=True)
     def test_resend_after_read_and_refresh(self, idle, fetch):
-        uid, wire = self.transfer()
-        rss.receive(io.BytesIO(wire))
+        uid, data = self.build()
+        rss.receive(io.BytesIO(data))
         dest = rss.HOME / (uid + ".epub")
         original = dest.read_bytes()
         rss.action("mark", uid, "read")
@@ -76,21 +72,39 @@ class ReadLater(TestCase):
         self.article.update(
             url="https://example.org/story?x=1&fbclid=abc", summary="Changed"
         )
-        self.assertEqual(
-            rss.receive(io.BytesIO(self.transfer()[1])), "Already delivered"
-        )
+        self.assertEqual(rss.receive(io.BytesIO(self.build()[1])), "Already delivered")
         self.assertEqual(dest.read_bytes(), original)
         self.assertFalse((rss.HOME / "unread.tsv").read_bytes())
         self.assertEqual(len(list(rss.HOME.glob("*.epub"))), 1)
         self.article["url"] = "https://example.org/story?x=2"
         self.assertNotEqual(uid, self.build()[0])
 
+    @patch("rss.idle_home", return_value=True)
+    @patch(
+        "rss.fetch",
+        return_value=b"<rss><channel><title>Other</title><item><title>Story</title></item></channel></rss>",
+    )
+    def test_mixed_feeds(self, fetch, idle):
+        url = "https://example.org/other"
+        rss.action("add", url)
+        uid, data = self.build()
+        rss.receive(io.BytesIO(data))
+        self.assertEqual(rss.action("sync", "latest"), 0)
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [url, url])
+        self.assertIn(uid, (rss.HOME / "latest.tsv").read_text())
+        rss.action("remove", rss.READ_LATER)
+        self.assertEqual(list(rss.state()), [rss.ident(url)])
+        self.assertEqual(len(list(rss.HOME.glob("*.epub"))), 1)
+
     def test_no_write_on_busy_or_incomplete_transfer(self):
-        _, wire = self.transfer()
-        with patch("rss.idle_home", return_value=False), self.assertRaises(SystemExit):
-            rss.receive(io.BytesIO(wire))
-        with self.assertRaisesRegex(ValueError, "incomplete"):
-            rss.receive(io.BytesIO(wire[:-1]))
+        _, data = self.build()
+        with (
+            patch("rss.idle_home", return_value=False),
+            self.assertRaisesRegex(ValueError, "Home"),
+        ):
+            rss.receive(io.BytesIO(data))
+        with self.assertRaises((BadZipFile, ValueError)):
+            rss.receive(io.BytesIO(data[:-100]))
         self.assertFalse(rss.HOME.exists())
 
     def test_cover_and_foreground(self):
