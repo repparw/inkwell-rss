@@ -1,5 +1,6 @@
 """Direct RSS and Atom subscriptions. No Miniflux credentials or server required."""
 
+import fcntl
 import hashlib
 import html
 import json
@@ -22,6 +23,10 @@ PER_FEED = 15
 
 def ident(s):
     return str(int.from_bytes(hashlib.sha256(s.encode()).digest()[:8], "big"))
+
+
+READ_LATER = ident("inkwell:read-later")
+MAX_TRANSFER = 6 * 1024 * 1024
 
 
 def url_ok(url):
@@ -155,7 +160,7 @@ def download(url, old):
     return {"url": url, "title": source, "entries": entries}
 
 
-def save(feeds):
+def save(feeds, *, prune=True):
     def table(name, rows):
         write(
             HOME / (name + ".tsv"),
@@ -200,12 +205,89 @@ def save(feeds):
     latest = [row for _, row in sorted(allrows, key=lambda v: v[0], reverse=True)]
     table("latest", latest[:60])
     table("unread", [r for r in latest if r[1] == "unread"][:60])
+    if not prune:
+        return
     for path in HOME.iterdir():
         if path.stem.isdecimal() and (
             (path.suffix == ".epub" and path.stem not in keep)
             or (path.suffix == ".tsv" and path.stem not in feeds)
         ):
             path.unlink()
+
+
+def idle_home(
+    proc=Path("/proc"),
+    hall=Path("/sys/devices/system/wario_hall/wario_hall0/hall_detect"),
+):
+    if hall.read_text().strip() != "0":
+        return False
+    homes, parents = [], set()
+    for path in proc.glob("[0-9]*/stat"):
+        try:
+            stat = path.read_text()
+        except FileNotFoundError:
+            continue
+        name, _, fields = stat.rpartition(")")
+        name = name.partition("(")[2]
+        if name in {"rss", "books", "settings", "arxiv"}:
+            return False
+        if name == "home":
+            homes.append(path.parent.name)
+        parents.add(fields.split()[1])
+    return len(homes) == 1 and homes[0] not in parents
+
+
+def receive(stream):
+    meta = json.loads(stream.readline(16384))
+    url = url_ok(meta["url"])
+    data = stream.read(MAX_TRANSFER + 1)
+    if (
+        not data
+        or len(data) > MAX_TRANSFER
+        or hashlib.sha256(data).hexdigest() != meta["sha256"]
+    ):
+        raise ValueError("Invalid or incomplete transfer")
+    # A slow sender must not hold the local feed worker lock during transfer.
+    with open(__file__, "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return store_article(ident("read-later\n" + url), meta, data)
+
+
+def store_article(uid, meta, data):
+    if not idle_home():
+        raise SystemExit("Leave the cover open and return to Home before sending")
+    feeds = state()
+    if READ_LATER not in feeds and len(feeds) >= MAX_FEEDS:
+        raise ValueError("No free feed slot")
+    feed = feeds.setdefault(
+        READ_LATER, {"title": "Read Later", "url": "inkwell:read-later", "entries": {}}
+    )
+    entries = feed["entries"]
+    path = HOME / (uid + ".epub")
+    if uid in entries and path.is_file():
+        with path.open("rb") as existing:
+            if (
+                hashlib.file_digest(existing, "sha256").hexdigest()
+                != entries[uid]["version"]
+            ):
+                raise ValueError("Stored article checksum mismatch")
+        return "Already delivered"
+    if path.exists() or (uid not in entries and len(entries) >= 60):
+        raise ValueError("Read Later is full or the filename is in use")
+    entry = entries.setdefault(
+        uid,
+        {
+            "title": clean(meta["title"])[:220],
+            "date": datetime.now(UTC).isoformat(),
+            "minutes": int(meta["minutes"]),
+            "read": False,
+        },
+    )
+    entry["version"] = meta["sha256"]
+    HOME.mkdir(parents=True, exist_ok=True)
+    write(path, data)
+    save(feeds, prune=False)
+    return "Delivered to Read Later"
 
 
 def action(cmd, arg="", status=""):
@@ -230,6 +312,7 @@ def action(cmd, arg="", status=""):
             return 9
         failures = 0
         keys = [arg] if arg in feeds else list(feeds)
+        keys = [key for key in keys if key != READ_LATER]
         for key in keys:
             try:
                 f = feeds[key]
@@ -250,8 +333,15 @@ def action(cmd, arg="", status=""):
 
 if __name__ == "__main__":
     try:
-        sys.exit(action(*sys.argv[1:]))
-    except OSError:
-        sys.exit(2)
-    except (ValueError, ET.ParseError, LookupError):
+        if sys.argv[1:] == ["receive"]:
+            print(receive(sys.stdin.buffer))
+        else:
+            with open(__file__, "rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                sys.exit(action(*sys.argv[1:]))
+    except (OSError, ValueError) as exc:
+        if sys.argv[1:] == ["receive"]:
+            sys.exit(str(exc))
+        sys.exit(2 if isinstance(exc, OSError) else 5)
+    except (ET.ParseError, LookupError):
         sys.exit(5)

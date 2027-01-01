@@ -14,6 +14,26 @@ Read RSS and Atom feeds offline on a Kindle Paperwhite 3 running [Inkwell](https
 
 Local storage holds up to 24 subscriptions with 15 items each. The combined local list shows up to 60 items. Miniflux caches the 30 newest items per view. Only content supplied by the feed or server is available. For excerpts, enable full article fetching in Miniflux.
 
+## Read Later on Paperwhite 3
+
+Prepare one JSON file per link you choose to send. The desktop script reads local files only. For an article without clear reuse permission, write a short summary in your own words. The EPUB labels it **Summary** and links the source name to the original.
+
+```json
+{
+  "url": "https://example.org/article",
+  "title": "The original title",
+  "author": "Original author",
+  "source": "Publication",
+  "summary": "What happened, why it matters and what remains uncertain."
+}
+```
+
+For material you have permission to copy, replace `summary` with a `rights` attribution and a `blocks` array. Each block is a plain paragraph, a heading such as `{"heading":"Results"}`, or a licensed local image such as `{"image":"map.jpg","alt":"Predicted lava flow","credit":"Creator and license"}`. Keep JPEG or PNG files beside the JSON. Check the rights for each image separately.
+
+Run `python3 read_later.py article.json` to create an EPUB beside the JSON. Review it before sending. Delivery requires the updated [RSS worker](rss.py) on the Kindle and an existing `inkwell-ssh --wifi` helper on the computer that verifies the Kindle's host key and forwards standard input.
+
+Leave the cover open at Home and run `python3 read_later.py article.json --send`. Open **RSS → Accounts → On this Kindle → Read Later**. If the Kindle is busy or offline, retry the same command later. Sharing the same URL again keeps the first copy and its read status. URL matching ignores fragments and common tracking parameters. The local list holds 60 articles. Unsubscribing from Read Later deletes the whole list.
+
 ## Installation and privacy
 
 This app targets the **common** edition on Paperwhite 3 with Settings → Apps. The community catalog is reviewed separately. Until accepted, the release files alone do not make it appear in the default catalog.

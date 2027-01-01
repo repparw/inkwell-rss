@@ -140,7 +140,6 @@ def book(uid, title, source, body, base_url="", dest=None):
     parser.close()
     fragments = []
     files = []
-    manifest = ""
     seen = set()
     words = 0
     size = 0
@@ -171,7 +170,6 @@ def book(uid, title, source, body, base_url="", dest=None):
                 kind, blob = result
                 size += len(blob)
                 name = f"image{len(files)}.{kind}"
-                manifest += f'<item id="img{len(files)}" href="{name}" media-type="image/{kind}"/>'
                 files.append((name, blob))
                 fragments.append(f'<p><img src="{name}" alt="{html.escape(alt)}"/></p>')
             elif alt:
@@ -183,7 +181,21 @@ def book(uid, title, source, body, base_url="", dest=None):
                 fragments.append("<p>" + html.escape(paragraph) + "</p>")
     minutes = max(1, round(words / 220))
     content = "".join(fragments) or "<p>No readable text in this entry.</p>"
+    return epub(uid, title, source, content, files, minutes, version)
+
+
+def epub(uid, title, source, content, files, minutes, version, *, publisher="", url=""):
     title, source = html.escape(title), html.escape(source)
+    manifest = "".join(
+        f'<item id="img{i}" href="{name}" media-type="image/{name.split(".")[-1]}"/>'
+        for i, (name, _) in enumerate(files)
+    )
+    metadata = ""
+    if url:
+        metadata = (
+            f"<dc:publisher>{html.escape(publisher)}</dc:publisher>"
+            f"<dc:source>{html.escape(url)}</dc:source>"
+        )
     data = io.BytesIO()
     with zipfile.ZipFile(
         data, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
@@ -198,7 +210,7 @@ def book(uid, title, source, body, base_url="", dest=None):
             z.writestr(name, blob, compress_type=zipfile.ZIP_STORED)
         z.writestr(
             "book.opf",
-            f"""<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">miniflux-{uid}</dc:identifier><dc:title>{title}</dc:title><dc:creator>{source}</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="a" href="article.xhtml" media-type="application/xhtml+xml"/><item id="toc" href="toc.ncx" media-type="application/x-dtbncx+xml"/>{manifest}</manifest><spine toc="toc"><itemref idref="a"/></spine></package>""",
+            f"""<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">miniflux-{uid}</dc:identifier><dc:title>{title}</dc:title><dc:creator>{source}</dc:creator>{metadata}<dc:language>en</dc:language></metadata><manifest><item id="a" href="article.xhtml" media-type="application/xhtml+xml"/><item id="toc" href="toc.ncx" media-type="application/x-dtbncx+xml"/>{manifest}</manifest><spine toc="toc"><itemref idref="a"/></spine></package>""",
         )
         z.writestr(
             "toc.ncx",
