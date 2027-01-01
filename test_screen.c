@@ -11,6 +11,10 @@ int main(void) {
     start_reader();
     assert(cloud == 1 && job && !unread && count == 8 && !strcmp(shelf, "latest"));
     complete(0);
+    reader_sleep();
+    assert(job && !manual && !strcmp(requested, "sync") && evq_head != evq_tail);
+    assert(input_wait(0).type == EV_NONE);
+    complete(0);
     draw();
     printf("P5\n%d %d\n255\n", W, H);
     assert(fwrite(fb, 1, W * H, stdout) == W * H);

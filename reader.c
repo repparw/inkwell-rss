@@ -223,6 +223,16 @@ static void refresh_list(int explicit) {
     }
     start_job("sync", cloud ? k : shelf, explicit);
 }
+static void reader_sleep(void) {
+#ifndef TEST_SCREEN
+    sleep_now();
+#endif
+    if (cloud && !drawer && !job) {
+        refresh_list(0);
+        /* Idle sleep can resume inside input_wait(-1). Return to the job loop. */
+        evq_push((event){EV_NONE});
+    }
+}
 static void open_scope(const char *id, const char *name) {
     choose(id, name);
     load();
@@ -680,10 +690,12 @@ int main(void) {
             flip();
             redraw = 0;
         }
+        idle_hook = reader_sleep;
         event e = input_wait(job ? 250 : -1);
+        idle_hook = sleep_now;
         if (e.type == EV_POWER) {
             touching = 0;
-            sleep_now();
+            reader_sleep();
             continue;
         }
         if (e.type == EV_DOWN)

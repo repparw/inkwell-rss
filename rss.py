@@ -1,13 +1,10 @@
 """Direct RSS and Atom subscriptions. No Miniflux credentials or server required."""
 
-import fcntl
 import hashlib
 import html
-import io
 import json
 import sys
 import urllib.request
-import zipfile
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -25,10 +22,6 @@ PER_FEED = 15
 
 def ident(s):
     return str(int.from_bytes(hashlib.sha256(s.encode()).digest()[:8], "big"))
-
-
-READ_LATER = ident("inkwell:read-later")
-MAX_TRANSFER = 6 * 1024 * 1024
 
 
 def url_ok(url):
@@ -162,7 +155,7 @@ def download(url, old):
     return {"url": url, "title": source, "entries": entries}
 
 
-def save(feeds, *, prune=True):
+def save(feeds):
     def table(name, rows):
         write(
             HOME / (name + ".tsv"),
@@ -207,89 +200,12 @@ def save(feeds, *, prune=True):
     latest = [row for _, row in sorted(allrows, key=lambda v: v[0], reverse=True)]
     table("latest", latest[:60])
     table("unread", [r for r in latest if r[1] == "unread"][:60])
-    if not prune:
-        return
     for path in HOME.iterdir():
         if path.stem.isdecimal() and (
             (path.suffix == ".epub" and path.stem not in keep)
             or (path.suffix == ".tsv" and path.stem not in feeds)
         ):
             path.unlink()
-
-
-def idle_home(
-    proc=Path("/proc"),
-    hall=Path("/sys/devices/system/wario_hall/wario_hall0/hall_detect"),
-):
-    if hall.read_text().strip() != "0":
-        return False
-    homes, parents = [], set()
-    for path in proc.glob("[0-9]*/stat"):
-        try:
-            stat = path.read_text()
-        except FileNotFoundError:
-            continue
-        name, _, fields = stat.rpartition(")")
-        name = name.partition("(")[2]
-        if name in {"rss", "books", "settings", "arxiv"}:
-            return False
-        if name == "home":
-            homes.append(path.parent.name)
-        parents.add(fields.split()[1])
-    return len(homes) == 1 and homes[0] not in parents
-
-
-def receive(stream):
-    data = stream.read(MAX_TRANSFER + 1)
-    if len(data) > MAX_TRANSFER:
-        raise ValueError("Article exceeds 6 MiB")
-    # Read the source and the existing book cache comment from the reviewed EPUB.
-    with zipfile.ZipFile(io.BytesIO(data)) as book_file:
-        if (
-            sum(i.file_size for i in book_file.infolist()) > MAX_TRANSFER
-            or book_file.testzip()
-        ):
-            raise ValueError("Oversized or damaged EPUB")
-        package = ET.fromstring(
-            book_file.read("book.opf"), parser=ET.XMLParser(target=FeedTree())
-        )
-        title = clean(package.findtext(".//{*}title"))[:220]
-        url = url_ok(package.findtext(".//{*}source", ""))
-        uid = ident("read-later\n" + url)
-        version, minutes = book_file.comment.split(b":")
-        if not title or version != uid.encode() or not minutes.isdigit():
-            raise ValueError("Expected a Read Later EPUB")
-
-    # A slow sender must not hold the local feed worker lock during transfer.
-    with open(__file__, "rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not idle_home():
-            raise ValueError("Leave the cover open and return to Home before sending")
-        feeds = state()
-        if READ_LATER not in feeds and len(feeds) >= MAX_FEEDS:
-            raise ValueError("No free feed slot")
-        feed = feeds.setdefault(
-            READ_LATER,
-            {"title": "Read Later", "url": "inkwell:read-later", "entries": {}},
-        )
-        entries = feed["entries"]
-        path = HOME / (uid + ".epub")
-        if uid in entries and path.is_file():
-            return "Already delivered"
-        if uid not in entries and len(entries) >= 60:
-            raise ValueError("Read Later is full")
-        if path.exists() and path.read_bytes() != data:
-            raise ValueError("Article filename already in use")
-        entries[uid] = {
-            "title": title,
-            "date": datetime.now(UTC).isoformat(),
-            "minutes": int(minutes),
-            "read": entries.get(uid, {}).get("read", False),
-        }
-        HOME.mkdir(parents=True, exist_ok=True)
-        write(path, data)
-        save(feeds, prune=False)
-        return "Delivered to Read Later"
 
 
 def action(cmd, arg="", status=""):
@@ -314,7 +230,6 @@ def action(cmd, arg="", status=""):
             return 9
         failures = 0
         keys = [arg] if arg in feeds else list(feeds)
-        keys = [key for key in keys if key != READ_LATER]
         for key in keys:
             try:
                 f = feeds[key]
@@ -334,22 +249,8 @@ def action(cmd, arg="", status=""):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["receive"]:
-        try:
-            print(receive(sys.stdin.buffer))
-            sys.exit(0)
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            ET.ParseError,
-            zipfile.BadZipFile,
-        ) as exc:
-            sys.exit(str(exc))
     try:
-        with open(__file__, "rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            sys.exit(action(*sys.argv[1:]))
+        sys.exit(action(*sys.argv[1:]))
     except OSError:
         sys.exit(2)
     except (ValueError, ET.ParseError, LookupError):

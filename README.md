@@ -12,11 +12,13 @@ Read RSS and Atom feeds offline on a Kindle Paperwhite 3 running [Inkwell](https
 - In **Accounts**, turn on **Download images** to include JPEG and PNG illustrations. This contacts external image hosts over HTTPS and reveals your IP address to them. It is off by default. Oversized, unsupported or unavailable images may be omitted.
 - In the local feed list, tap **…** and **Unsubscribe** to remove the feed and its downloaded articles. This has no effect on Miniflux.
 
-Local storage holds up to 24 subscriptions with 15 items each. The combined local list shows up to 60 items. Miniflux caches the 30 newest items per view. Only content supplied by the feed or server is available. For excerpts, enable full article fetching in Miniflux.
+Local storage holds up to 24 subscriptions with 15 items each. The combined local list shows up to 60 items. Miniflux caches the 30 newest items per view. All articles and Unread also include up to 30 unread Read Later items. Only content supplied by the feed or server is available. For excerpts, enable full article fetching in Miniflux.
 
-## Read Later on Paperwhite 3
+## Read Later with Miniflux
 
-Prepare one JSON file per link you choose to send. The desktop script reads local files only. For an article without clear reuse permission, write a short summary in your own words. The EPUB labels it **Summary** and links the source name to the original.
+Queue a link while the Kindle is asleep. On the machine running triage, supply `MINIFLUX_URL` (the HTTPS base URL) and `MINIFLUX_API_KEY` for the same account you use in RSS. Keep the key in a secret store. The first enqueue creates a Read Later feed in Miniflux with polling disabled. Its `.invalid` address identifies the feed locally. No public feed or Kindle SSH access is required.
+
+For a linked summary, save the following fields in `article.json`. Use your own words when reuse rights are unclear.
 
 ```json
 {
@@ -28,15 +30,11 @@ Prepare one JSON file per link you choose to send. The desktop script reads loca
 }
 ```
 
-For material you have permission to copy, replace `summary` with a `rights` attribution and a `blocks` array. Each block is a plain paragraph, a heading such as `{"heading":"Results"}`, or a licensed local image such as `{"image":"map.jpg","alt":"Predicted lava flow","credit":"Creator and license"}`. Keep JPEG or PNG files beside the JSON. Check the rights for each image separately.
+For licensed material, replace `summary` with a `rights` attribution and a `blocks` array. Each block is a plain paragraph, a heading such as `{"heading":"Results"}`, or an image such as `{"image":"https://example.org/map.jpg","alt":"Predicted lava flow","credit":"Creator and license"}`. Check image permissions separately. Images use the reader’s **Download images** setting.
 
-Run `python3 read_later.py article.json` and review the EPUB at the printed path. To send it, install the updated [RSS worker](rss.py) and use your existing SSH connection. Leave the cover open at Home. Replace `kindle` with your verified SSH host and use the printed filename.
+Run `python3 read_later.py article.json` once per selection. It prints the Miniflux entry ID. Sending a URL again keeps the original article and read state. Matching ignores fragments and common tracking parameters.
 
-```sh
-ssh kindle '/usr/bin/python3 -IB /usr/local/apps/rss/rss.py receive' < 123456789.epub
-```
-
-Open **RSS → Accounts → On this Kindle → Read Later**. If the Kindle is busy or offline, retry the same command later. Sharing the same URL again keeps the first copy and its read status. URL matching ignores fragments and common tracking parameters. The local list holds 60 articles. Unsubscribing from Read Later deletes the whole list.
+Open RSS with that Miniflux account selected. The active list syncs on open, on wake and when you pull down. If Wi-Fi is unavailable, the saved article stays in Miniflux until the next successful sync. Choose **Read Later** from the feed menu to browse the queue. Miniflux retention settings apply.
 
 ## Installation and privacy
 

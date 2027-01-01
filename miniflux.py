@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -25,6 +26,8 @@ SHELVES = {
     "starred": "entries?starred=true&",
 }
 LIMIT = 30
+READ_LATER_URL = "https://inkwell.invalid/read-later"
+READ_LATER_TAG = "inkwell-read-later"
 ACCOUNTS = Path("/usr/local/apps/rss/accounts")
 PROFILE = None
 
@@ -120,10 +123,15 @@ def images_on():
     return (DATA / "images").is_file()
 
 
-def book(uid, title, source, body, base_url="", dest=None):
+def book(uid, title, source, body, base_url="", dest=None, *, read_later=False):
     enabled = images_on()
+    format_version = 3 if read_later else 2
     version = (
-        hashlib.sha256(json.dumps([2, title, source, body, base_url, enabled]).encode())
+        hashlib.sha256(
+            json.dumps(
+                [format_version, title, source, body, base_url, enabled]
+            ).encode()
+        )
         .hexdigest()
         .encode()
     )
@@ -140,6 +148,7 @@ def book(uid, title, source, body, base_url="", dest=None):
     parser.close()
     fragments = []
     files = []
+    manifest = ""
     seen = set()
     words = 0
     size = 0
@@ -170,8 +179,12 @@ def book(uid, title, source, body, base_url="", dest=None):
                 kind, blob = result
                 size += len(blob)
                 name = f"image{len(files)}.{kind}"
+                manifest += f'<item id="img{len(files)}" href="{name}" media-type="image/{kind}"/>'
                 files.append((name, blob))
-                fragments.append(f'<p><img src="{name}" alt="{html.escape(alt)}"/></p>')
+                width = ' style="width:100%"' if read_later else ""
+                fragments.append(
+                    f'<p><img{width} src="{name}" alt="{html.escape(alt)}"/></p>'
+                )
             elif alt:
                 fragments.append("<p><em>" + html.escape(alt) + "</em></p>")
         else:
@@ -181,20 +194,13 @@ def book(uid, title, source, body, base_url="", dest=None):
                 fragments.append("<p>" + html.escape(paragraph) + "</p>")
     minutes = max(1, round(words / 220))
     content = "".join(fragments) or "<p>No readable text in this entry.</p>"
-    return epub(uid, title, source, content, files, minutes, version)
-
-
-def epub(uid, title, source, content, files, minutes, version, *, publisher="", url=""):
     title, source = html.escape(title), html.escape(source)
-    manifest = "".join(
-        f'<item id="img{i}" href="{name}" media-type="image/{name.split(".")[-1]}"/>'
-        for i, (name, _) in enumerate(files)
-    )
     metadata = ""
-    if url:
-        metadata = (
-            f"<dc:publisher>{html.escape(publisher)}</dc:publisher>"
-            f"<dc:source>{html.escape(url)}</dc:source>"
+    if read_later:
+        url = html.escape(check_url(base_url))
+        metadata = f"<dc:source>{url}</dc:source>"
+        content += (
+            f'<p><a href="{url}">{html.escape(urlsplit(base_url).hostname)}</a></p>'
         )
     data = io.BytesIO()
     with zipfile.ZipFile(
@@ -286,13 +292,15 @@ def api(path, update=None):
 
 
 def request(account, path, update=None):
+    opml = path == "import"
+    post = opml or path == "feeds" or path.endswith("/entries/import")
     req = urllib.request.Request(
         check_url(account["base"]) + "/v1/" + path,
-        method=("POST" if path == "feeds" else "PUT") if update else "GET",
-        data=json.dumps(update).encode() if update else None,
+        method=("POST" if post else "PUT") if update else "GET",
+        data=update if opml else json.dumps(update).encode() if update else None,
         headers={
             "X-Auth-Token": account["token"],
-            "Content-Type": "application/json",
+            "Content-Type": "application/xml" if opml else "application/json",
             "User-Agent": "Inkwell-Miniflux/1",
         },
     )
@@ -383,8 +391,24 @@ def sync(shelf):
     flush()
     records = []
     path = path + f"order=published_at&direction=desc&limit={LIMIT}"
-    entries = api(path)["entries"]
-    for entry in entries[:LIMIT]:
+    entries = api(path)["entries"][:LIMIT]
+    if shelf in ("latest", "unread") and len(entries) == LIMIT:
+        # A busy news feed can push saved articles off the first page while asleep.
+        seen = {e["id"] for e in entries}
+        try:
+            queue = api(
+                f"entries?tags={READ_LATER_TAG}&status=unread&order=id&direction=desc&limit={LIMIT}"
+            )
+        except (OSError, ValueError):
+            if len(rows(shelf)) > LIMIT:
+                raise  # Keep previously cached queue items through an outage.
+            queue = {"entries": []}
+        entries.extend(
+            e
+            for e in queue["entries"][:LIMIT]
+            if e["id"] not in seen and e["feed"].get("feed_url") == READ_LATER_URL
+        )
+    for entry in entries:
         uid = str(int(entry["id"]))
         dest = HOME / (uid + ".epub")
         title = clean(entry["title"])[:220] or "Untitled"
@@ -392,7 +416,17 @@ def sync(shelf):
         date = clean(entry["published_at"])[:10]
         status = "read" if entry["status"] == "read" else "unread"
         body = entry.get("content") or ""
-        payload, minutes = book(uid, title, source, body, entry.get("url", ""), dest)
+        read_later = entry["feed"].get("feed_url") == READ_LATER_URL
+        byline = clean(entry.get("author")) if read_later else source
+        payload, minutes = book(
+            uid,
+            title,
+            byline or source,
+            body,
+            entry.get("url", ""),
+            dest,
+            read_later=read_later,
+        )
         if payload is not None:
             write(dest, payload)
         duration = f"{minutes} min"
@@ -439,6 +473,10 @@ def main(args):
     elif args == ["flush"]:
         flush()
     elif len(args) == 2 and args[0] == "sync":
+        # Inkwell resumes the app before Wi-Fi has reacquired its address.
+        online = Path("/usr/local/bin/wait-online")
+        if online.is_file() and subprocess.run([online, "10"], check=False).returncode:
+            raise OSError("Offline")
         sync(args[1])
     elif len(args) == 3 and args[0] == "mark":
         mark(*args[1:])
