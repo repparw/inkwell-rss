@@ -38,11 +38,15 @@ def inspect(data):
     return kind
 
 
+def exhausted():
+    return remaining < 1024 or (deadline is not None and time.monotonic() >= deadline)
+
+
 def download(url):
     global remaining, deadline
     if deadline is None:
         deadline = time.monotonic() + 25
-    if remaining < 1024 or time.monotonic() >= deadline or len(url) > 2048:
+    if exhausted() or len(url) > 2048:
         return None
     try:
         u = urlsplit(url)
@@ -96,6 +100,9 @@ def download(url):
             timeout=8,
         )
         remaining -= len(result.stdout)
+        if result.returncode == 63 and limit < MAX_FILE:
+            # curl hit the remaining sync allowance, not the per-file limit.
+            remaining = 0
         if result.returncode or len(result.stdout) > limit:
             return None
         kind = inspect(result.stdout)

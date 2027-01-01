@@ -89,7 +89,7 @@ class Text(HTMLParser):
         if tag in ("script", "style", "svg", "iframe", "noscript"):
             self.hide += 1
         if not self.hide:
-            if tag == "img" and len(self.images) < 8:
+            if tag == "img":
                 a = dict(attrs)
                 if (
                     a.get("src")
@@ -123,18 +123,34 @@ def images_on():
 def book(uid, title, source, body, base_url="", dest=None):
     enabled = images_on()
     version = (
-        hashlib.sha256(json.dumps([2, title, source, body, base_url, enabled]).encode())
+        hashlib.sha256(json.dumps([3, title, source, body, base_url, enabled]).encode())
         .hexdigest()
         .encode()
     )
+    # A partial EPUB is readable immediately. Resume at the first deferred
+    # image on the next refresh, keeping the earlier illustrations offline.
+    resume = 0
+    cached = {}
     if dest and dest.is_file():
         try:
             with zipfile.ZipFile(dest) as z:
-                checksum, minutes = z.comment.split(b":")
+                checksum, minutes, cursor = z.comment.split(b":")
                 if checksum == version:
-                    return None, int(minutes)
-        except (OSError, zipfile.BadZipFile, ValueError):
-            pass
+                    if not cursor or pictures.exhausted():
+                        return None, int(minutes)
+                    budget = pictures.MAX_BOOK
+                    for info in z.infolist():
+                        match = re.fullmatch(
+                            r"image([0-9]+)\.(jpeg|png)", info.filename
+                        )
+                        if match and info.file_size <= min(budget, pictures.MAX_FILE):
+                            cached[int(match[1])] = (match[2], z.read(info))
+                            budget -= info.file_size
+                    resume = int(cursor)
+        except (OSError, zipfile.BadZipFile, ValueError, RuntimeError):
+            cached.clear()
+    deferred = b""
+    attempts = 0
     parser = Text()
     parser.feed(body[:600000])
     parser.close()
@@ -150,7 +166,8 @@ def book(uid, title, source, body, base_url="", dest=None):
             and raw[1:].isdecimal()
             and int(raw[1:]) < len(parser.images)
         ):
-            src, alt = parser.images[int(raw[1:])]
+            index = int(raw[1:])
+            src, alt = parser.images[index]
             try:
                 url = urljoin(base_url, src)
                 parsed = urlsplit(url)
@@ -163,14 +180,25 @@ def book(uid, title, source, body, base_url="", dest=None):
             )
             if key in seen:
                 continue
-            result = (
-                pictures.download(url) if enabled and size < pictures.MAX_BOOK else None
-            )
+            result = cached.get(index)
+            if (
+                enabled
+                and index >= resume
+                and not deferred
+                and size < pictures.MAX_BOOK
+            ):
+                if attempts >= 8 or pictures.exhausted():
+                    deferred = str(index).encode()
+                else:
+                    attempts += 1
+                    result = pictures.download(url)
+                    if not result and pictures.exhausted():
+                        deferred = str(index).encode()
             if result and size + len(result[1]) <= pictures.MAX_BOOK:
                 seen.add(key)
                 kind, blob = result
                 size += len(blob)
-                name = f"image{len(files)}.{kind}"
+                name = f"image{index}.{kind}"
                 manifest += f'<item id="img{len(files)}" href="{name}" media-type="image/{kind}"/>'
                 files.append((name, blob))
                 fragments.append(f'<p><img src="{name}" alt="{html.escape(alt)}"/></p>')
@@ -188,7 +216,7 @@ def book(uid, title, source, body, base_url="", dest=None):
     with zipfile.ZipFile(
         data, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
     ) as z:
-        z.comment = version + b":" + str(minutes).encode()
+        z.comment = b":".join((version, str(minutes).encode(), deferred))
         z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
         z.writestr(
             "META-INF/container.xml",

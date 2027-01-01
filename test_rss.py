@@ -34,6 +34,24 @@ class Feeds(TestCase):
         self.assertEqual(rss.action("remove", rss.ident("https://one.example")), 0)
         self.assertEqual(len(list(rss.HOME.glob("*.epub"))), 1)
 
+    @patch("rss.fetch", return_value=RSS.replace(b"</p>", b'</p><img src="/pic.jpg">'))
+    def test_local_refresh_resumes_images_and_keeps_read_state(self, fetch):
+        with patch("miniflux.DATA", rss.HOME):
+            (rss.HOME / "images").touch()
+            with patch("pictures.remaining", 0):
+                rss.action("add", "one.example")
+            path = next(rss.HOME.glob("*.epub"))
+            rss.action("mark", path.stem, "read")
+            with patch(
+                "pictures.download", return_value=("jpeg", b"photo")
+            ) as download:
+                rss.action("sync", "latest")
+                rss.action("sync", "latest")
+                download.assert_called_once_with("https://one.example/pic.jpg")
+            with ZipFile(path) as z:
+                self.assertEqual(z.read("image0.jpeg"), b"photo")
+            self.assertNotIn(path.stem, (rss.HOME / "unread.tsv").read_text())
+
     def test_embedded_html_doctype(self):
         embedded = RSS.replace(b"<p>A longer", b"<!DOCTYPE html><p>A longer")
         self.assertEqual(len(rss.parse("https://one.example", embedded)[1]), 1)
