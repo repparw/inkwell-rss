@@ -1,6 +1,7 @@
 import io
 import tempfile
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest import TestCase, main
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -123,6 +124,59 @@ class Worker(TestCase):
         self.assertTrue((m.HOME / "2.epub").exists())
         m.sync("starred")
         self.assertFalse((m.HOME / "2.epub").exists())
+
+    @patch("pictures.deadline", None)
+    @patch("pictures.remaining", m.pictures.MAX_SYNC)
+    @patch(
+        "pictures.socket.getaddrinfo", return_value=[(0, 0, 0, "", ("8.8.8.8", 443))]
+    )
+    @patch("pictures.subprocess.run")
+    @patch("miniflux.api")
+    def test_retry_only_transient_images_on_unchanged_refresh(
+        self, api, run, addresses
+    ):
+        (m.DATA / "images").touch()
+        entry = fake(1)
+        entry["content"] += "".join(
+            f'<img src="https://example.org/{i}.png" alt="photo {i}">' for i in range(5)
+        )
+        api.return_value = {"entries": [entry]}
+        png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0@\0\0\0@"
+        calls = []
+
+        def fetch(command, **kwargs):
+            self.assertEqual(
+                command[command.index("--write-out") + 1], "%{stderr}%{http_code}"
+            )
+            i = int(Path(command[-1]).stem)
+            calls.append(i)
+            if i == 3 or (i == 1 and calls.count(i) == 1):
+                return CompletedProcess(command, 22, b"", b"503")
+            if i == 4:
+                return CompletedProcess(command, 22, b"", b"404")
+            return CompletedProcess(command, 0, png + bytes([i]), b"200")
+
+        run.side_effect = fetch
+        m.sync("starred")
+        self.assertFalse(m.pictures.exhausted())
+        with ZipFile(m.HOME / "1.epub") as book:
+            self.assertIn(b"Worth a look", book.read("article.xhtml"))
+            self.assertIn(b"photo 1", book.read("article.xhtml"))
+            self.assertNotIn("image1.png", book.namelist())
+        m.mark("1", "read")
+        self.assertEqual(m.pending(), {"1": "read"})
+        entry["status"] = "read"
+        m.sync("starred")
+        api.assert_any_call("entries", {"entry_ids": [1], "status": "read"})
+        self.assertEqual(calls, [0, 1, 2, 3, 4, 1, 3])
+        self.assertFalse(m.pending())
+        self.assertEqual(m.rows("starred")[0][1], "read")
+        with ZipFile(m.HOME / "1.epub") as book:
+            for i in range(3):
+                self.assertEqual(book.read(f"image{i}.png"), png + bytes([i]))
+        m.sync("starred")
+        m.sync("starred")
+        self.assertEqual(calls, [0, 1, 2, 3, 4, 1, 3, 3])
 
     def test_config(self):
         with self.assertRaises(ValueError):

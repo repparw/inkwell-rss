@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from miniflux import book, clean, images_on, write
+from miniflux import book, clean, write
 
 HOME = Path("/mnt/us/inkwell-rss")
 MAX_BYTES = 2 * 1024 * 1024
@@ -139,17 +139,13 @@ def download(url, old):
     for uid, (title, date, body) in items.items():
         prev = old.get(uid, {})
         dest = HOME / (uid + ".epub")
-        fingerprint = ident(title + body + str(images_on()))
-        if prev.get("version") != fingerprint or not dest.is_file():
-            payload, minutes = book(uid, title, source, body, url)
+        payload, minutes = book(uid, title, source, body, url, dest)
+        if payload is not None:
             write(dest, payload)
-        else:
-            minutes = prev["minutes"]
         entries[uid] = {
             "title": title,
             "date": date,
             "minutes": minutes,
-            "version": fingerprint,
             "read": prev.get("read", False),
         }
     return {"url": url, "title": source, "entries": entries}

@@ -25,6 +25,7 @@ SHELVES = {
     "starred": "entries?starred=true&",
 }
 LIMIT = 30
+IMAGE_RETRIES = 2
 ACCOUNTS = Path("/usr/local/apps/rss/accounts")
 PROFILE = None
 
@@ -89,7 +90,7 @@ class Text(HTMLParser):
         if tag in ("script", "style", "svg", "iframe", "noscript"):
             self.hide += 1
         if not self.hide:
-            if tag == "img" and len(self.images) < 8:
+            if tag == "img":
                 a = dict(attrs)
                 if (
                     a.get("src")
@@ -120,21 +121,59 @@ def images_on():
     return (DATA / "images").is_file()
 
 
+def fetch_image(url, index, retries):
+    failures = retries.pop(index, 0)
+    try:
+        result = pictures.download(url)
+    except pictures.TemporaryFailure:
+        if failures < IMAGE_RETRIES:
+            retries[index] = failures + 1
+        return None
+    if not result and pictures.exhausted():
+        # A sync limit can interrupt a retry without using up the attempt.
+        retries[index] = failures
+    return result
+
+
 def book(uid, title, source, body, base_url="", dest=None):
     enabled = images_on()
     version = (
-        hashlib.sha256(json.dumps([2, title, source, body, base_url, enabled]).encode())
+        hashlib.sha256(json.dumps([3, title, source, body, base_url, enabled]).encode())
         .hexdigest()
         .encode()
     )
+    # The cursor tracks unattempted images. Transient failures before it
+    # retry independently, so one slow host cannot block later pictures.
+    resume = 0
+    retries = {}
+    cached = {}
     if dest and dest.is_file():
         try:
             with zipfile.ZipFile(dest) as z:
-                checksum, minutes = z.comment.split(b":")
+                checksum, minutes, state = z.comment.split(b":", 2)
                 if checksum == version:
-                    return None, int(minutes)
-        except (OSError, zipfile.BadZipFile, ValueError):
-            pass
+                    cursor, separator, failures = state.partition(b":")
+                    if not separator:
+                        # Older caches recorded no failures. Recheck only missing images.
+                        cursor = b"0"
+                    if (not cursor and not failures) or pictures.exhausted():
+                        return None, int(minutes)
+                    budget = pictures.MAX_BOOK
+                    for info in z.infolist():
+                        match = re.fullmatch(
+                            r"image([0-9]+)\.(jpeg|png)", info.filename
+                        )
+                        if match and info.file_size <= min(budget, pictures.MAX_FILE):
+                            cached[int(match[1])] = (match[2], z.read(info))
+                            budget -= info.file_size
+                    if failures:
+                        retries = {int(k): int(v) for k, v in json.loads(failures)}
+                    resume = int(cursor) if cursor else None
+        except (OSError, zipfile.BadZipFile, ValueError, RuntimeError, TypeError):
+            cached.clear()
+            retries.clear()
+    deferred = b""
+    attempts = 0
     parser = Text()
     parser.feed(body[:600000])
     parser.close()
@@ -143,14 +182,15 @@ def book(uid, title, source, body, base_url="", dest=None):
     manifest = ""
     seen = set()
     words = 0
-    size = 0
+    space = pictures.MAX_BOOK - sum(len(blob) for _, blob in cached.values())
     for raw in "".join(parser.parts).splitlines():
         if (
             raw.startswith("\x01")
             and raw[1:].isdecimal()
             and int(raw[1:]) < len(parser.images)
         ):
-            src, alt = parser.images[int(raw[1:])]
+            index = int(raw[1:])
+            src, alt = parser.images[index]
             try:
                 url = urljoin(base_url, src)
                 parsed = urlsplit(url)
@@ -162,15 +202,27 @@ def book(uid, title, source, body, base_url="", dest=None):
                 else url
             )
             if key in seen:
+                retries.pop(index, None)
                 continue
-            result = (
-                pictures.download(url) if enabled and size < pictures.MAX_BOOK else None
-            )
-            if result and size + len(result[1]) <= pictures.MAX_BOOK:
+            result = cached.get(index)
+            fresh = resume is not None and index >= resume
+            if enabled and not result and (fresh or index in retries):
+                if not space:
+                    retries.pop(index, None)
+                elif attempts >= 8 or pictures.exhausted():
+                    if fresh and not deferred:
+                        deferred = str(index).encode()
+                else:
+                    attempts += 1
+                    result = fetch_image(url, index, retries)
+                    if result and len(result[1]) > space:
+                        result = None
+                    if result:
+                        space -= len(result[1])
+            if result:
                 seen.add(key)
                 kind, blob = result
-                size += len(blob)
-                name = f"image{len(files)}.{kind}"
+                name = f"image{index}.{kind}"
                 manifest += f'<item id="img{len(files)}" href="{name}" media-type="image/{kind}"/>'
                 files.append((name, blob))
                 fragments.append(f'<p><img src="{name}" alt="{html.escape(alt)}"/></p>')
@@ -188,7 +240,8 @@ def book(uid, title, source, body, base_url="", dest=None):
     with zipfile.ZipFile(
         data, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
     ) as z:
-        z.comment = version + b":" + str(minutes).encode()
+        failures = json.dumps(list(retries.items())).encode() if retries else b""
+        z.comment = b":".join((version, str(minutes).encode(), deferred, failures))
         z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
         z.writestr(
             "META-INF/container.xml",

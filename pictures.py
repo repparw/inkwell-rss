@@ -14,6 +14,10 @@ remaining = MAX_SYNC
 deadline = None
 
 
+class TemporaryFailure(Exception):
+    """A later refresh may be able to fetch this image."""
+
+
 def inspect(data):
     if data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
         w, h = struct.unpack(">II", data[16:24])
@@ -38,11 +42,15 @@ def inspect(data):
     return kind
 
 
+def exhausted():
+    return remaining < 1024 or (deadline is not None and time.monotonic() >= deadline)
+
+
 def download(url):
     global remaining, deadline
     if deadline is None:
         deadline = time.monotonic() + 25
-    if remaining < 1024 or time.monotonic() >= deadline or len(url) > 2048:
+    if exhausted() or len(url) > 2048:
         return None
     try:
         u = urlsplit(url)
@@ -75,6 +83,8 @@ def download(url):
                 "-q",
                 "--silent",
                 "--fail",
+                "--write-out",
+                "%{stderr}%{http_code}",
                 "--globoff",
                 "--noproxy",
                 "*",
@@ -96,11 +106,32 @@ def download(url):
             timeout=8,
         )
         remaining -= len(result.stdout)
+        if result.returncode == 63 and limit < MAX_FILE:
+            # curl hit the remaining sync allowance, not the per-file limit.
+            remaining = 0
+        # With --fail, curl uses 22 for both permanent and transient HTTP errors.
+        if result.returncode == 22 and result.stderr in (
+            b"408",
+            b"429",
+            b"500",
+            b"502",
+            b"503",
+            b"504",
+        ):
+            raise TemporaryFailure
+        if result.returncode in (6, 7, 18, 28, 52, 55, 56):
+            raise TemporaryFailure
         if result.returncode or len(result.stdout) > limit:
             return None
         kind = inspect(result.stdout)
         if kind:
             return kind, result.stdout
-    except (OSError, ValueError, IndexError, struct.error, subprocess.TimeoutExpired):
+    except (TimeoutError, subprocess.TimeoutExpired) as error:
+        raise TemporaryFailure from error
+    except socket.gaierror as error:
+        if error.errno == socket.EAI_AGAIN:
+            raise TemporaryFailure from error
+        return None
+    except (OSError, ValueError, IndexError, struct.error):
         return None
     return None
