@@ -124,3 +124,33 @@ class Illustrations(TestCase):
             with patch.object(pictures, "remaining", remaining):
                 self.assertIsNone(pictures.download("https://example.org/a.png"))
                 self.assertEqual(pictures.exhausted(), remaining < pictures.MAX_FILE)
+
+    @patch("pictures.download")
+    def test_repair_older_epub_keeps_good_images_within_book_limit(self, download):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.object(miniflux, "DATA", Path(d)),
+        ):
+            (Path(d) / "images").touch()
+            dest = Path(d) / "1.epub"
+            args = (
+                "1",
+                "Title",
+                "Feed",
+                '<img src="/a"><img src="/b">',
+                "https://example.org",
+            )
+            download.side_effect = [None, ("png", b"existing")]
+            dest.write_bytes(miniflux.book(*args)[0])
+            with ZipFile(dest, "a") as z:
+                # Previous builds had only the checksum, minutes and cursor.
+                z.comment = z.comment.rsplit(b":", 1)[0]
+            download.reset_mock()
+            download.side_effect = None
+            download.return_value = ("png", b"recovered")
+            with patch.object(pictures, "MAX_BOOK", 12):
+                repaired, _ = miniflux.book(*args, dest=dest)
+            download.assert_called_once_with("https://example.org/a")
+            with ZipFile(io.BytesIO(repaired)) as z:
+                self.assertEqual(z.read("image1.png"), b"existing")
+                self.assertNotIn("image0.png", z.namelist())

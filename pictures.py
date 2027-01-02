@@ -14,6 +14,10 @@ remaining = MAX_SYNC
 deadline = None
 
 
+class TemporaryFailure(Exception):
+    """A later refresh may be able to fetch this image."""
+
+
 def inspect(data):
     if data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
         w, h = struct.unpack(">II", data[16:24])
@@ -79,6 +83,8 @@ def download(url):
                 "-q",
                 "--silent",
                 "--fail",
+                "--write-out",
+                "%{stderr}%{http_code}",
                 "--globoff",
                 "--noproxy",
                 "*",
@@ -103,11 +109,29 @@ def download(url):
         if result.returncode == 63 and limit < MAX_FILE:
             # curl hit the remaining sync allowance, not the per-file limit.
             remaining = 0
+        # With --fail, curl uses 22 for both permanent and transient HTTP errors.
+        if result.returncode == 22 and result.stderr in (
+            b"408",
+            b"429",
+            b"500",
+            b"502",
+            b"503",
+            b"504",
+        ):
+            raise TemporaryFailure
+        if result.returncode in (6, 7, 18, 28, 52, 55, 56):
+            raise TemporaryFailure
         if result.returncode or len(result.stdout) > limit:
             return None
         kind = inspect(result.stdout)
         if kind:
             return kind, result.stdout
-    except (OSError, ValueError, IndexError, struct.error, subprocess.TimeoutExpired):
+    except (TimeoutError, subprocess.TimeoutExpired) as error:
+        raise TemporaryFailure from error
+    except socket.gaierror as error:
+        if error.errno == socket.EAI_AGAIN:
+            raise TemporaryFailure from error
+        return None
+    except (OSError, ValueError, IndexError, struct.error):
         return None
     return None
